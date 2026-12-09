@@ -478,7 +478,7 @@ services:
     restart: on-failure:5
 
   metrics-manager:
-    image: intel/metrics-manager:2026.3.0-rc2
+    image: intel/metrics-manager:2026.3.0
     privileged: true
     volumes:
       - /sys:/sys

@@ -1,8 +1,8 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-# Override file for compose-scenescape.yml (RI stack).
-# Applied on top of ri-compose.yaml to ensure multi-instance compatibility
+# Override file for compose-scenescape.yml (RI stack), used in isolated mode.
+# Applied on top of it to ensure multi-instance compatibility
 # when multiple Smart Traffic Intersection Agent instances run on the same host.
 
 services:
@@ -40,3 +40,10 @@ services:
   broker:
     ports: !override
       - ":1883"
+
+  # Same as nginx above: the base file hardcodes these container names.
+  prometheus:
+    container_name: ${INTERSECTION_NAME:-trafficagent}-prometheus
+
+  metrics-manager:
+    container_name: ${INTERSECTION_NAME:-trafficagent}-metrics-manager

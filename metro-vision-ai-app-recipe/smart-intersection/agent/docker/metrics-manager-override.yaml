@@ -1,0 +1,58 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+# Agent-specific Metrics Manager settings, applied only in isolated mode where the agent
+# runs its own Smart Intersection stack. In attach mode the Metrics Manager of the running
+# Smart Intersection deployment is used as is.
+
+services:
+  # Metrics Manager - unified service for host telemetry and custom STIA metrics
+  metrics-manager:
+    image: ${METRICS_MANAGER_IMAGE:-intel/metrics-manager}:${METRICS_MANAGER_TAG:-2026.3.0-rc2}
+    environment:
+      no_proxy: localhost,127.0.0.1,traffic-agent,ovms-service,metrics-manager,${no_proxy:-${NO_PROXY:-}}
+      NO_PROXY: localhost,127.0.0.1,traffic-agent,ovms-service,metrics-manager,${NO_PROXY:-${no_proxy:-}}
+      http_proxy: ${http_proxy:-}
+      HTTP_PROXY: ${HTTP_PROXY:-${http_proxy:-}}
+      https_proxy: ${https_proxy:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-${https_proxy:-}}
+      METRICS_PORT: 9090
+      TELEGRAF_PORT: 9273
+      TELEGRAF_HTTP_PORT: 8186
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
+      METRICS_MANAGER_HOSTNAME: ${METRICS_MANAGER_HOSTNAME:-}
+      CUSTOM_METRICS_DIR: /app/custom-metrics
+      TELEGRAF_CONFIG_PATH: /etc/telegraf/telegraf.conf
+      METRICS_RETENTION_SECONDS: ${METRICS_RETENTION_SECONDS:-300}
+      MAX_METRICS_BATCH_SIZE: ${MAX_METRICS_BATCH_SIZE:-1000}
+      # Interval (ms) at which the SSE stream pushes metrics to the dashboard.
+      PROMETHEUS_POLLER_INTERVAL_MS: ${METRICS_POLL_INTERVAL_MS:-1000}
+    expose:
+      - "9090"
+      - "9273"
+      - "8186"
+    # qmassa GPU telemetry and NPU telemetry require host-level sysfs/proc access.
+    # Keep this service on trusted development/edge nodes only.
+    privileged: ${METRICS_MANAGER_PRIVILEGED:-true}
+    security_opt:
+      - apparmor:unconfined
+    devices:
+      - /dev/dri:/dev/dri
+    pid: host
+    volumes:
+      - /sys:/sys:ro
+      - /run:/run:ro
+      - metrics-manager-custom-metrics:/app/custom-metrics
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9090/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    networks:
+      - scenescape
+    restart: unless-stopped
+
+volumes:
+  metrics-manager-custom-metrics:

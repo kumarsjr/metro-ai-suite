@@ -209,145 +209,221 @@ def test_cached_model_keeps_diagnostics_out_of_model_name(tmp_path):
     assert "MODEL=<test/model>\n" in result.stdout
 
 
-def git(*args):
+AGENT_DIR = SETUP_SCRIPT.parent
+RI_DIR = AGENT_DIR.parent
+RECIPE_DIR = RI_DIR.parent
+INTERSECTION_NAME = json.loads(
+    (AGENT_DIR / "src/config/deployment_instance.json").read_text()
+)["name"]
+USE_RECIPE = 'DEPS_DIR="$2"; RI_DIR="$2/smart-intersection"; '
+
+
+def run_script(option, env):
     return subprocess.run(
-        ["git", *map(str, args)],
-        check=True,
+        ["bash", "--noprofile", "--norc", "-c", 'source "$1" "$2"', "bash",
+         str(SETUP_SCRIPT), option],
+        env={"PATH": os.defpath, **env},
         capture_output=True,
         text=True,
         timeout=10,
-        env={
-            **os.environ,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": "/dev/null",
-        },
+        check=True,
     )
 
 
 @pytest.fixture
-def dependency_repo(tmp_path):
-    def create(subdir):
-        repo = tmp_path / "upstream"
-        git("init", "--initial-branch=release-test", repo)
-        install = repo / subdir / "smart-intersection/install.sh"
-        install.parent.mkdir(parents=True)
-        install.write_text("#!/bin/sh\nexit 23\n")
-        install.chmod(0o755)
-        git("-C", repo, "add", ".")
-        git(
-            "-C",
-            repo,
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "commit",
-            "-m",
-            "Dependency fixture",
-        )
-        return repo
+def fake_docker(tmp_path):
+    """Environment with a docker CLI that records its calls instead of running them."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "docker.log"
+    docker = bin_dir / "docker"
+    docker.write_text(
+        "#!/bin/bash\n"
+        "# SPDX-FileCopyrightText: (C) 2026 Intel Corporation\n"
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        'printf "%s\\n" "$*" >> "$DOCKER_LOG"\n'
+        'if [ "$1" = ps ]; then printf "%s" "${FAKE_RUNNING_CONTAINER:-}"; fi\n'
+    )
+    docker.chmod(0o755)
+    env = {"PATH": f"{bin_dir}{os.pathsep}{os.defpath}", "DOCKER_LOG": str(log)}
+    return env, lambda: log.read_text().splitlines() if log.exists() else []
 
-    return create
+
+@pytest.fixture
+def recipe(tmp_path):
+    """Minimal stand-in for the Vision recipe folder with Smart Intersection in it."""
+    root = tmp_path / "recipe"
+    secrets = root / "smart-intersection/src/secrets"
+    secrets.mkdir(parents=True)
+    (secrets / "supass").write_text("secret")
+    (root / "compose-scenescape.yml").write_text("services: {}\n")
+
+    def write_install(path, body):
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+
+    write_install(root / "smart-intersection/install.sh", "exit 0\n")
+    write_install(
+        root / "install.sh", 'echo "$1" > installed.txt && touch docker-compose.yml\n'
+    )
+    return root, write_install
+
+
+def test_setup_uses_enclosing_smart_intersection_folder():
+    result = run_setup("printenv RI_DIR DEPS_DIR")
+    assert result.stdout.splitlines() == [str(RI_DIR), str(RECIPE_DIR)]
 
 
 @pytest.mark.parametrize(
-    "subdir",
-    ["metro-vision-ai-app-recipe", "metro-ai-suite/metro-vision-ai-app-recipe"],
+    ("env", "project"),
+    [
+        ({}, INTERSECTION_NAME),
+        ({"STIA_MODE": "attach"}, RECIPE_DIR.name),
+        ({"STIA_MODE": "attach", "COMPOSE_PROJECT_NAME": "custom"}, "custom"),
+    ],
 )
-@pytest.mark.parametrize("existing", [False, True])
-def test_dependency_checkout_supports_layouts_and_retries(
-    tmp_path, dependency_repo, subdir, existing
+def test_mode_selects_compose_project(env, project):
+    result = run_setup('printf "%s\\n" "$PROJECT_NAME"', env)
+    assert result.stdout.strip() == project
+
+
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        ({"STIA_MODE": "shared"}, "Invalid STIA_MODE"),
+        (
+            {"STIA_MODE": "attach", "STIA_DEMO_INTERSECTION": "intersection_1"},
+            "only available in isolated mode",
+        ),
+        (
+            {"STIA_MODE": "attach", "ENABLE_TC": "true"},
+            "only available in isolated mode",
+        ),
+    ],
+)
+def test_unsupported_mode_combinations_are_rejected(env, message):
+    result = run_setup("true", env, expected_returncode=1)
+    assert message in result.stderr
+
+
+def test_isolated_compose_layers_agent_on_local_smart_intersection(fake_docker):
+    env, docker_calls = fake_docker
+    run_setup("stia_compose config", env)
+    (call,) = docker_calls()
+    assert call == (
+        f"compose --project-directory {RECIPE_DIR}"
+        f" -f {RECIPE_DIR}/compose-scenescape.yml"
+        f" -f {AGENT_DIR}/docker/ri-override.yaml"
+        f" -f {AGENT_DIR}/docker/agent-compose.yaml"
+        f" -f {AGENT_DIR}/docker/metrics-manager-override.yaml"
+        f" -p {INTERSECTION_NAME} config"
+    )
+
+
+def test_attach_compose_targets_recipe_deployment(fake_docker):
+    env, docker_calls = fake_docker
+    run_setup("stia_compose config", {**env, "STIA_MODE": "attach"})
+    (call,) = docker_calls()
+    assert call == (
+        f"compose --project-directory {RECIPE_DIR}"
+        f" -f {RECIPE_DIR}/docker-compose.yml"
+        f" -f {AGENT_DIR}/docker/agent-compose.yaml config"
+    )
+
+
+@pytest.mark.parametrize(
+    ("running", "expected"),
+    [
+        (
+            "abc123",
+            [
+                "--no-build --no-deps --wait ovms-service",
+                "--no-build --no-deps traffic-agent",
+            ],
+        ),
+        ("", ["--no-build"]),
+    ],
+)
+def test_attach_leaves_running_smart_intersection_untouched(
+    fake_docker, running, expected
 ):
-    repo = dependency_repo(subdir)
-    clone = tmp_path / "dependency clone"
-    if existing:
-        git("clone", "--sparse", repo, clone)
-        git("-C", clone, "sparse-checkout", "set", "wrong-layout")
-        (clone / "keep.txt").write_text("local data")
-
-    result = run_setup(
-        'CLONE_PATH="$2"; SI_SETUP_REPO_URL="$3"; SI_SETUP_BRANCH=release-test; '
-        "prepare_dependency_checkout && prepare_dependency_checkout && "
-        'printf "RI_DIR=%s\\n" "$RI_DIR"',
-        args=(clone, repo),
+    env, docker_calls = fake_docker
+    run_setup(
+        "start_stack --no-build",
+        {**env, "STIA_MODE": "attach", "FAKE_RUNNING_CONTAINER": running},
     )
-    assert f"RI_DIR={clone}/{subdir}/smart-intersection" in result.stdout
-    assert (clone / subdir / "smart-intersection/install.sh").is_file()
-    if existing:
-        assert (clone / "keep.txt").read_text() == "local data"
-        assert "Cloning repository" not in result.stdout
-
-    install = clone / subdir / "smart-intersection/install.sh"
-    install.write_text("#!/bin/sh\nexit 42\n")
-    run_setup('CLONE_PATH="$2"; prepare_dependency_checkout', args=(clone,))
-    assert install.read_text() == "#!/bin/sh\nexit 42\n"
+    ups = [call.split(" up -d ")[1] for call in docker_calls() if " up -d " in call]
+    assert ups == expected
 
 
-def test_dependency_clone_failure_stops_before_sparse_checkout(
-    tmp_path, dependency_repo
-):
-    repo = dependency_repo("metro-vision-ai-app-recipe")
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("isolated", f"-p {INTERSECTION_NAME} down"),
+        ("attach", "rm -sf traffic-agent ovms-service"),
+    ],
+)
+def test_stop_scope_follows_mode(fake_docker, mode, expected):
+    env, docker_calls = fake_docker
+    run_script("--stop", {**env, "STIA_MODE": mode})
+    (call,) = docker_calls()
+    assert call.endswith(expected)
+
+
+def test_missing_smart_intersection_is_reported_without_cloning(tmp_path, fake_docker):
+    env, _ = fake_docker
+    missing = tmp_path / "recipe"
     result = run_setup(
-        'CLONE_PATH="$2"; SI_SETUP_REPO_URL="$3"; SI_SETUP_BRANCH=missing; '
-        "prepare_dependency_checkout",
-        args=(tmp_path / "clone", repo),
+        USE_RECIPE + "git() { echo GIT_CALLED; }; check_and_setup_dependencies",
+        env,
+        args=(missing,),
         expected_returncode=1,
     )
-    assert "Failed to clone dependencies" in result.stdout
-    assert "cannot change to" not in result.stderr
+    assert "Smart Intersection was not found" in result.stdout
+    assert "GIT_CALLED" not in result.stdout
+    assert not missing.exists()
 
 
-def test_dependency_checkout_preserves_non_repository_directory(tmp_path):
-    clone = tmp_path / "clone"
-    clone.mkdir()
-    marker = clone / "keep.txt"
-    marker.write_text("local data")
+def test_dependency_install_failure_preserves_working_directory(recipe, fake_docker):
+    env, _ = fake_docker
+    root, write_install = recipe
+    write_install(root / "smart-intersection/install.sh", "exit 23\n")
     result = run_setup(
-        'CLONE_PATH="$2"; SI_SETUP_REPO_URL="$2"; prepare_dependency_checkout',
-        args=(clone,),
-        expected_returncode=1,
-    )
-    assert "Failed to clone dependencies" in result.stdout
-    assert marker.read_text() == "local data"
-
-
-def test_dependency_checkout_rejects_unsupported_layout(tmp_path, dependency_repo):
-    repo = dependency_repo("unsupported")
-    result = run_setup(
-        'CLONE_PATH="$2"; prepare_dependency_checkout',
-        args=(repo,),
-        expected_returncode=1,
-    )
-    assert "supported layout" in result.stdout
-
-
-def test_dependency_sparse_failure_is_reported(tmp_path, dependency_repo):
-    repo = dependency_repo("metro-vision-ai-app-recipe")
-    clone = tmp_path / "clone"
-    git("clone", "--sparse", repo, clone)
-    result = run_setup(
-        'CLONE_PATH="$2"; '
-        'git() { if [ "$3" = sparse-checkout ]; then return 1; fi; command git "$@"; }; '
-        "prepare_dependency_checkout",
-        args=(clone,),
-        expected_returncode=1,
-    )
-    assert "Failed to populate dependency checkout" in result.stdout
-    assert not (
-        clone / "metro-vision-ai-app-recipe/smart-intersection/install.sh"
-    ).exists()
-
-
-def test_dependency_install_failure_preserves_working_directory(dependency_repo):
-    repo = dependency_repo("metro-vision-ai-app-recipe")
-    result = run_setup(
-        'CLONE_PATH="$2"; before="$PWD"; '
+        USE_RECIPE + 'before="$PWD"; '
         "check_and_setup_dependencies; status=$?; "
         '[ "$status" -eq 1 ] && [ "$PWD" = "$before" ]',
-        args=(repo,),
+        env,
+        args=(root,),
     )
     assert "Failed to run install.sh" in result.stdout
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_attach_installs_smart_intersection_only_when_missing(recipe, installed):
+    root, _ = recipe
+    if installed:
+        (root / "docker-compose.yml").write_text("services: {}\n")
+    result = run_setup(
+        USE_RECIPE + 'check_and_setup_dependencies && printf "SUPASS=%s\\n" "$SUPASS"',
+        {"STIA_MODE": "attach"},
+        args=(root,),
+    )
+    assert "SUPASS=secret" in result.stdout
+    marker = root / "installed.txt"
+    if installed:
+        assert not marker.exists()
+    else:
+        assert marker.read_text() == "smart-intersection\n"
+
+
+def test_attach_refuses_recipe_installed_for_another_application(recipe):
+    root, _ = recipe
+    (root / ".env").write_text("SAMPLE_APP=smart-parking\n")
+    result = run_setup(
+        USE_RECIPE + "check_and_setup_dependencies",
+        {"STIA_MODE": "attach"},
+        args=(root,),
+        expected_returncode=1,
+    )
+    assert "set up for 'smart-parking'" in result.stdout
+    assert not (root / "installed.txt").exists()

@@ -447,7 +447,7 @@ class UIComponents:
                     # This is a UI-side mitigation/diagnostic for the
                     # "frozen video" symptom in ITEP-92089; the underlying
                     # video source issue lives in the upstream ingestion
-                    # pipeline (deps/metro-vision submodule) and is tracked
+                    # pipeline (Smart Intersection) and is tracked
                     # separately.
                     if image_timestamp:
                         if isinstance(image_timestamp, str):
